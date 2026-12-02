@@ -4,7 +4,7 @@
 #include "ebcc_codec.h"
 #include <assert.h>
 #include <string.h>
-/* The master's 48-byte layout is retained exactly. Version 2 uses reserved
+/* The master's 48-byte layout is retained exactly. Versions 2 and 3 use reserved
  * for the component count; a single-plane quantization step occupies the two
  * residual range fields. Multi-plane residual metadata lives in the payload. */
 typedef struct {
@@ -14,11 +14,11 @@ typedef struct {
     uint16_t reserved;
     uint32_t minval_bits;
     uint32_t maxval_bits;
-    uint64_t coeffs_size;
+    uint64_t mask_payload_size; /* Fill value and compressed mask in v3. Raw residual size in v1/v2. */
     uint32_t residual_minval_bits;
     uint32_t residual_maxval_bits;
-    uint64_t compressed_size;
-    uint64_t tail_size;
+    uint64_t residual_payload_size;
+    uint64_t base_payload_size;
 } ebcc_header_t;
 
 typedef struct { uint64_t raw_size, size; double step; } residual_header_t;

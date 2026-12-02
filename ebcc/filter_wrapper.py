@@ -2,7 +2,7 @@ import argparse
 import struct
 import os
 import sys
-from typing import Tuple
+from typing import Optional, Tuple
 from collections.abc import Mapping
 
 def double_to_uint32(f):
@@ -16,9 +16,14 @@ def float_to_uint32(f):
 class EBCC_Filter(Mapping):
     FILTER_ID = 308
 
-    def __init__(self, base_cr: float, height: int, width: int, residual_opt: Tuple[str, float], data_dim: int = 2, chunks: Tuple[int, ...] = None):
-        assert height > 0 and width > 0
-        base_cr = float(base_cr)
+    def __init__(self, base_cr: Optional[float] = None, height: Optional[int] = None,
+                 width: Optional[int] = None, residual_opt: Optional[Tuple[str, float]] = None,
+                 data_dim: int = 2, chunks: Tuple[int, ...] = None):
+        if height is None or width is None or height <= 0 or width <= 0:
+            raise ValueError("height and width must be positive")
+        if base_cr is None and (residual_opt is None or residual_opt[0] == "fixed_cr"):
+            raise ValueError("fixed_cr requires a target base_cr")
+        base_cr = float(base_cr) if base_cr is not None else 0.0
         hdf_filter_opts = [int(height), int(width), float_to_uint32(base_cr)]
         self.base_cr = base_cr
         self.height = height

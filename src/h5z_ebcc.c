@@ -1,10 +1,8 @@
-#include "hdf5_stub.h"
+#include "h5z_ebcc.h"
 #include <stdlib.h>
 #include <assert.h>
-#include "ebcc_codec.h"
+#include <string.h>
 #include "log.h"
-
-#define H5Z_FILTER_EBCC 308
 
 static size_t H5Z_filter_ebcc(unsigned int flags, size_t cd_nelmts, const unsigned int cd_values[], size_t nbytes, size_t *buf_size, void **buf);
 
@@ -18,7 +16,11 @@ const H5Z_class2_t H5Z_EBCC[1] = {{
     1,                              /* decoder_present flag (set to true) */
     "HDF5 EBCC filter L&L",         /* Filter name for debugging    */
     NULL,                           /* The "can apply" callback     */
+#ifdef EBCC_HDF5_ENHANCED
+    ebcc_set_local,
+#else
     NULL,                           /* The "set local" callback     */
+#endif
     (H5Z_func_t) H5Z_filter_ebcc,    /* The actual filter function   */
 }};
 
@@ -36,10 +38,16 @@ float uint_ptr_to_double(const unsigned int *ptr) {
 }
 
 EBCC_API void populate_config(codec_config_t *config, size_t cd_nelmts, const unsigned int cd_values[], size_t buf_size) {
-    if (cd_nelmts < 4) {
-        log_fatal("EBCC filter requires at least 4 configuration values, got %lu", cd_nelmts);
-        exit(1);
+    size_t user_count = ebcc_user_cd_count(cd_nelmts, cd_values);
+    if (!user_count) {
+        log_error("Invalid EBCC filter arguments");
+        memset(config, 0, sizeof(*config));
+        return;
     }
+    config->has_fill_value = cd_nelmts > user_count;
+    config->fill_value = 0;
+    if (config->has_fill_value)
+        memcpy(&config->fill_value, &cd_values[user_count], sizeof(config->fill_value));
 
     for (size_t i = 0; i < NDIMS; ++i) {
         config->chunk_dims[i] = 0;
@@ -80,11 +88,11 @@ EBCC_API void populate_config(codec_config_t *config, size_t cd_nelmts, const un
     config->residual_compression_type = (residual_t) cd_values[3];
     switch (config->residual_compression_type) {
         case FIXED_CR:
-            assert(cd_nelmts == 4);
+            assert(user_count == 4);
             break;
         case MAX_ERROR:
         case RELATIVE_ERROR:
-            assert(cd_nelmts == 5);
+            assert(user_count == 5);
             config->error = uint_ptr_to_float(&cd_values[4]);
             break;
     }
@@ -118,9 +126,10 @@ static htri_t can_apply_ebcc(hid_t dcpl_id, hid_t type_id, hid_t space_id) {
  *  base compression ratio (as float bits)
  *  mode: fixed_cr=0, max_error=1, relative_error=2
  *  error bound (as float bits; omitted for fixed_cr)
+ *  optional dataset fill value (appended by the enhanced plugin)
 */
 static size_t H5Z_filter_ebcc(unsigned int flags, size_t cd_nelmts, const unsigned int cd_values[], size_t nbytes, size_t *buf_size, void **buf) {
-    if (cd_nelmts > 5) return 0;
+    if (cd_nelmts > EBCC_MAX_CD_VALUES) return 0;
 
     if (flags & H5Z_FLAG_REVERSE) {
         // decompress data

@@ -30,11 +30,11 @@ class EbccHeader(ctypes.Structure):
         ("reserved", ctypes.c_uint16),
         ("minval_bits", ctypes.c_uint32),
         ("maxval_bits", ctypes.c_uint32),
-        ("coeffs_size", ctypes.c_uint64),
+        ("mask_payload_size", ctypes.c_uint64),
         ("residual_minval_bits", ctypes.c_uint32),
         ("residual_maxval_bits", ctypes.c_uint32),
-        ("compressed_size", ctypes.c_uint64),
-        ("tail_size", ctypes.c_uint64),
+        ("residual_payload_size", ctypes.c_uint64),
+        ("base_payload_size", ctypes.c_uint64),
     ]
 
 
@@ -87,7 +87,6 @@ def make_config(shape, chunk_shape=None, *, base_cr=2.0, error=0.01, residual_ty
     config.dims[:] = shape
     config.base_cr = base_cr
     config.residual_compression_type = residual_type
-    config.residual_cr = 0.0
     config.error = error
     config.chunk_dims[:] = chunk_shape or (0, 0, 0)
     return config
@@ -197,6 +196,25 @@ def codestream_transform(codestream):
     segment_length = int.from_bytes(codestream[marker_offset + 2:marker_offset + 4], "big")
     cod_payload = codestream[marker_offset + 4:marker_offset + 2 + segment_length]
     return cod_payload[9]
+
+
+@pytest.mark.parametrize("components", [1, 3])
+@pytest.mark.parametrize("sample", [False, True])
+def test_v2_residual_size_is_ignored_when_loading_mask_size(ebcc_lib, monkeypatch, components, sample):
+    monkeypatch.setenv("EBCC_KAPPA", ".01")
+    monkeypatch.setenv("EBCC_INTERNAL_SAMPLE_RESIDUAL", str(int(sample)))
+    data = np.random.default_rng(123).normal(size=(components, 33, 35)).astype(np.float32)
+    config = make_config(data.shape, error=.005)
+    encoded = bytearray(encode_plain(ebcc_lib, data, config))
+    header = EbccHeader.from_buffer(encoded)
+    directory_bytes = 24 * components if components > 1 else 0
+    assert header.residual_payload_size > directory_bytes
+    assert header.version == 3 and header.mask_payload_size == 0
+    expected = decode_chunking(ebcc_lib, encoded, data.shape)
+    assert np.max(np.abs(expected - data)) <= config.error
+    header.version = 2
+    header.mask_payload_size = 2**64 - 1  # This slot held the raw residual size in v2.
+    np.testing.assert_array_equal(decode_chunking(ebcc_lib, encoded, data.shape), expected)
 
 
 def test_chunking_header_and_slab_roundtrip(ebcc_lib):
@@ -372,15 +390,15 @@ def test_fixed_cr_mode_uses_base_compression_ratio(ebcc_lib, components, disable
             config = make_config(shape, base_cr=ratio, residual_type=FIXED_CR, error=float('nan'))
             encoded = encode_plain(ebcc_lib, data, config)
             header = EbccHeader.from_buffer_copy(encoded)
-            assert bytes(header.magic) == b'EBCC' and header.version == 2
+            assert bytes(header.magic) == b'EBCC' and header.version == 3
             assert header.flags == 0 and header.reserved == components
-            assert header.coeffs_size == header.residual_minval_bits == header.residual_maxval_bits == 0
+            assert header.mask_payload_size == header.residual_minval_bits == header.residual_maxval_bits == 0
             # Volumes retain an empty residual directory in the existing format.
-            assert header.compressed_size == (24 * components if components > 1 else 0)
+            assert header.residual_payload_size == (24 * components if components > 1 else 0)
             start = ctypes.sizeof(EbccHeader)
-            assert encoded[start:start + header.compressed_size] == bytes(header.compressed_size)
-            assert len(encoded) == start + header.compressed_size + header.tail_size
-            assert data.nbytes / header.tail_size == pytest.approx(ratio, rel=.15)
+            assert encoded[start:start + header.residual_payload_size] == bytes(header.residual_payload_size)
+            assert len(encoded) == start + header.residual_payload_size + header.base_payload_size
+            assert data.nbytes / header.base_payload_size == pytest.approx(ratio, rel=.15)
             decoded = decode_chunking(ebcc_lib, encoded, shape)
             assert np.isfinite(decoded).all()
             sizes.append(len(encoded))
@@ -443,3 +461,104 @@ def test_cli_compression_mode(args, base_cr, residual_opt):
     warning = 'Warning: --base_cr is ignored when an error bound is supplied.'
     assert (warning in result.stderr) == ignored_ratio
     assert warning not in result.stdout
+
+
+@pytest.mark.parametrize("mode", [FIXED_CR, MAX_ERROR, RELATIVE_ERROR])
+def test_nearest_fill_and_mask_roundtrip(ebcc_lib, monkeypatch, mode):
+    shape = (3, 33, 35)
+    data = make_data(shape)
+    # A completely missing middle plane has equidistant neighbours. Make both
+    # equal so the expected nearest sample is independent of tie breaking.
+    data[2] = data[0]
+    nearest = np.broadcast_to(data[0], shape).copy()
+    data[1] = np.nan
+    config = make_config(shape, residual_type=mode)
+    monkeypatch.setenv("EBCC_FILL_VALUE", "nan")
+    encoded = encode_plain(ebcc_lib, data, config)
+    header = EbccHeader.from_buffer_copy(encoded)
+    end = ctypes.sizeof(header) + header.residual_payload_size + header.base_payload_size
+    assert header.flags & 8
+    assert header.mask_payload_size == len(encoded) - end > ctypes.sizeof(ctypes.c_float)
+    assert np.isnan(data[1]).all()  # The source buffer is caller-owned.
+
+    monkeypatch.setenv("EBCC_FILL_VALUE", "-9999")
+    # Decode the base and residual without the trailer to inspect the values
+    # fed to compression, including positions normally hidden by the mask.
+    ordinary = bytearray(encoded[:end])
+    ordinary[5] &= ~8
+    EbccHeader.from_buffer(ordinary).mask_payload_size = 0
+    field = decode_chunking(ebcc_lib, ordinary, shape)
+    tolerance = {FIXED_CR: .1, MAX_ERROR: config.error,
+                 RELATIVE_ERROR: config.error * np.ptp(nearest)}[mode]
+    np.testing.assert_allclose(field, nearest, rtol=0, atol=tolerance)
+    decoded = decode_chunking(ebcc_lib, encoded, shape)
+    assert np.isnan(decoded[1]).all()
+    np.testing.assert_array_equal(decoded[[0, 2]], field[[0, 2]])
+    v2 = bytearray(encoded)
+    EbccHeader.from_buffer(v2).version = 2
+    output = ctypes.POINTER(ctypes.c_float)()
+    for block in (bytes(v2), bytes(v2[:end])):  # A v2 mask flag is invalid even without a trailer.
+        assert ebcc_lib.ebcc_decode_chunking(block, len(block), ctypes.byref(output)) == 0
+        assert not output
+    EbccHeader.from_buffer(v2).flags &= ~8
+    assert ebcc_lib.ebcc_decode_chunking(bytes(v2), len(v2), ctypes.byref(output)) == 0
+    assert not output
+
+
+@pytest.mark.parametrize("all_fill", [True, False])
+def test_constant_with_fill_and_truncated_mask(ebcc_lib, monkeypatch, all_fill):
+    data = np.full((1, 33, 35), -9999, dtype=np.float32)
+    if not all_fill:
+        data.flat[1::3] = 2.75
+    monkeypatch.setenv("EBCC_FILL_VALUE", "-9999")
+    encoded = encode_plain(ebcc_lib, data, make_config(data.shape))
+    assert EbccHeader.from_buffer_copy(encoded).flags == 1 | 8
+    monkeypatch.delenv("EBCC_FILL_VALUE")
+    np.testing.assert_array_equal(decode_chunking(ebcc_lib, encoded, data.shape), data)
+    output = ctypes.POINTER(ctypes.c_float)()
+    assert ebcc_lib.ebcc_decode_chunking(encoded[:-1], len(encoded) - 1, ctypes.byref(output)) == 0
+    assert not output
+    malformed = bytearray(encoded)
+    header = EbccHeader.from_buffer(malformed)
+    for invalid_size in (0, header.mask_payload_size - 1, 2**64 - 1):
+        header.mask_payload_size = invalid_size
+        assert ebcc_lib.ebcc_decode_chunking(bytes(malformed), len(malformed), ctypes.byref(output)) == 0
+        assert not output
+
+
+def test_nearest_replacement_uses_both_spatial_axes(ebcc_lib, monkeypatch):
+    data = np.full((1, 33, 35), np.nan, dtype=np.float32)
+    data[0, 3, 5], data[0, 20, 25] = 1, 9
+    row, col = np.indices(data.shape[1:])
+    first = abs(row - 3) + abs(col - 5)
+    second = abs(row - 20) + abs(col - 25)
+    monkeypatch.setenv("EBCC_FILL_VALUE", "nan")
+    encoded = encode_plain(ebcc_lib, data, make_config(data.shape))
+    header = EbccHeader.from_buffer_copy(encoded)
+    field = bytearray(encoded[:ctypes.sizeof(header) + header.residual_payload_size + header.base_payload_size])
+    field[5] &= ~8
+    EbccHeader.from_buffer(field).mask_payload_size = 0
+    decoded = decode_chunking(ebcc_lib, field, data.shape)[0]
+    np.testing.assert_allclose(decoded[first < second], 1, atol=.01, rtol=0)
+    np.testing.assert_allclose(decoded[second < first], 9, atol=.01, rtol=0)
+
+
+@pytest.mark.parametrize("fill_source", ["environment", "config"])
+def test_fill_excluded_from_chunked_relative_bound(ebcc_lib, monkeypatch, fill_source):
+    data = make_data((1, 65, 35))
+    masked = np.zeros(data.shape, dtype=bool)
+    masked[:, ::4, ::3] = True
+    config = make_config(data.shape, (1, 32, 32), residual_type=RELATIVE_ERROR, error=.001)
+    if fill_source == "environment":
+        data[masked] = -1e20
+        monkeypatch.setenv("EBCC_FILL_VALUE", "-1e20")
+    else:
+        data[masked] = np.nan
+        config.fill_value = np.nan
+        config.has_fill_value = 1
+        monkeypatch.delenv("EBCC_FILL_VALUE", raising=False)
+    encoded = encode_chunking_compat(ebcc_lib, data, config)
+    monkeypatch.delenv("EBCC_FILL_VALUE", raising=False)
+    decoded = decode_chunking(ebcc_lib, encoded, data.shape)
+    np.testing.assert_array_equal(decoded[masked], data[masked])
+    assert np.max(np.abs(decoded[~masked] - data[~masked])) <= config.error * np.ptp(data[~masked])

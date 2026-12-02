@@ -41,9 +41,32 @@ endif()
 option(EBCC_SAMPLE_RESIDUAL "Use sparse sample corrections instead of CDF 5/3 residuals" OFF)
 option(EBCC_FIXED_QUANTIZATION "Use nearest coefficient quantization and retain every coding pass" OFF)
 
-set(EBCC_SOURCES ebcc_codec.c ebcc_encode.c ebcc_decode.c ebcc_decode_legacy.c ebcc_base.c ebcc_residual.c ebcc_wavelet.c ebcc_mct.c spiht/spiht_re.c log/log.c)
+set(EBCC_SOURCES ebcc_codec.c ebcc_encode.c ebcc_decode.c ebcc_decode_legacy.c ebcc_fill.c ebcc_base.c ebcc_residual.c ebcc_wavelet.c ebcc_mct.c spiht/spiht_re.c log/log.c)
 
 add_library(h5z_ebcc SHARED h5z_ebcc.c ${EBCC_SOURCES})
+option(EBCC_HDF5_ENHANCED "Validate tile dimensions and read dataset fill values using the host HDF5 library" OFF)
+if(EBCC_HDF5_ENHANCED)
+  # Restrict only the HDF5 lookup. The codec dependencies still use static libraries.
+  function(ebcc_find_shared_hdf5)
+    if(WIN32)
+      # The plugin's dllimport declarations require an import library at link time.
+      list(REMOVE_ITEM CMAKE_FIND_LIBRARY_SUFFIXES ".a")
+    else()
+      set(CMAKE_FIND_LIBRARY_SUFFIXES "${CMAKE_SHARED_LIBRARY_SUFFIX}")
+    endif()
+    find_library(EBCC_HDF5_LIBRARY NAMES hdf5 hdf5_serial
+      HINTS ${HDF5_ROOT} ENV HDF5_ROOT PATH_SUFFIXES lib lib64
+      DOC "Host HDF5 shared C library (import library on Windows)" REQUIRED)
+  endfunction()
+  ebcc_find_shared_hdf5()
+  # A cached or explicitly supplied path bypasses find_library's suffix search.
+  if(EBCC_HDF5_LIBRARY MATCHES "\\.a$" AND NOT (WIN32 AND EBCC_HDF5_LIBRARY MATCHES "\\.dll\\.a$"))
+    message(FATAL_ERROR "EBCC_HDF5_ENHANCED requires the shared HDF5 library. EBCC_HDF5_LIBRARY points to a static archive: ${EBCC_HDF5_LIBRARY}")
+  endif()
+  target_sources(h5z_ebcc PRIVATE h5z_ebcc_enhanced.c)
+  target_compile_definitions(h5z_ebcc PRIVATE EBCC_HDF5_ENHANCED)
+  target_link_libraries(h5z_ebcc PRIVATE "${EBCC_HDF5_LIBRARY}")
+endif()
 set_property(TARGET h5z_ebcc PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
 if(WIN32)
   target_compile_definitions(h5z_ebcc PRIVATE EBCC_DLL_EXPORTS)

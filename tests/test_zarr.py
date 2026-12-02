@@ -119,8 +119,8 @@ class TestZarrIntegration:
         assert decoded.shape == data.shape and np.isfinite(decoded).all()
         from test_c_api import EbccHeader
         header = EbccHeader.from_buffer_copy(encoded)
-        assert header.coeffs_size == header.compressed_size == 0
-        assert header.tail_size > 0
+        assert header.mask_payload_size == header.residual_payload_size == 0
+        assert header.base_payload_size > 0
         
         # Higher compression ratios should generally produce smaller output
         original_size = data.nbytes

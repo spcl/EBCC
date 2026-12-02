@@ -36,8 +36,23 @@ git clone --recurse-submodules https://github.com/spcl/EBCC.git
 mkdir -p EBCC/src/build
 cd EBCC/src/build
 cmake -DCMAKE_INSTALL_PREFIX=. ..
+# To link against the host's shared HDF5 library, use this configure command instead:
+# cmake -DCMAKE_INSTALL_PREFIX=. -DEBCC_HDF5_ENHANCED=ON ..
 make && make install
 # the compiled filter is stored in `src/build/lib/libh5z_ebcc.so`
+```
+
+The EBCC plugin builds without linking to HDF5 by default. To link against the host application's shared HDF5 library, pass `-DEBCC_HDF5_ENHANCED=ON` to CMake or set `CMAKE_ARGS="-DEBCC_HDF5_ENHANCED=ON"` for a pip source build. To select the library explicitly, pass `-DEBCC_HDF5_LIBRARY=/path/to/libhdf5.so` (use the DLL import library on Windows). Either build configuration can read files written by the other.
+
+When linked to HDF5, the plugin requires a little-endian float32 dataset and checks that the tile height and width match its last two chunk dimensions. It also honors an explicit dataset fill value. In this example, setting `fillvalue` preserves NaNs while EBCC bounds the absolute error of other values to 0.01.
+
+```python
+import h5py
+from ebcc.filter_wrapper import EBCC_Filter
+
+options = EBCC_Filter(height=64, width=96, residual_opt=("max_error_target", 0.01))
+with h5py.File("field.h5", "w") as f:
+    f.create_dataset("field", data=field, fillvalue=float("nan"), **options)
 ```
 
 # User guide
@@ -46,7 +61,7 @@ EBCC compresses float32 arrays with at least two dimensions using a JPEG2000 bas
 
 1. `FIXED_CR` (`"fixed_cr"` or `residual_opt=None`): compress only the base layer using `base_cr` as the target compression ratio relative to the original float32 data. No error bound is enforced; the achieved ratio depends on the data and chunk size.
 2. `MAX_ERROR` (`"max_error_target"`): maximum absolute error in the units of the data.
-3. `RELATIVE_ERROR` (`"relative_error_target"`): maximum absolute error divided by the data range of the entire chunk.
+3. `RELATIVE_ERROR` (`"relative_error_target"`): maximum absolute error divided by the data range of each chunk.
 
 `FIXED_CR` requires a finite positive `base_cr`. The other modes require a finite positive error bound, verify the reconstructed data against that bound, and ignore `base_cr`. Files written by earlier released versions remain readable.
 
@@ -83,26 +98,23 @@ Make sure the necessary libraries are loaded with `export LD_LIBRARY_PATH=/usr/l
 Set `HDF5_PLUGIN_PATH` to the plugin directory and use `ebcc/filter_wrapper.py` to generate CDO filter options. For example, with a maximum absolute error of 0.5 and tiles of 721x1440 (used by ERA5):
 
 ```bash
-HDF5_PLUGIN_PATH=<path/to/filter> cdo -b F32 --filter 308,721,1440,1128792064,1,1056964608 copy temperature.nc compressed.nc
-# or
-HDF5_PLUGIN_PATH=<path/to/filter> cdo -b F32 --filter $(python ebcc/filter_wrapper.py --height 721 --width 1440 -m 0.5) copy temperature.nc compressed.nc
+export HDF5_PLUGIN_PATH=/path/to/filter
+filter_options=$(python ebcc/filter_wrapper.py --height 721 --width 1440 -m 0.5)
+cdo -b F32 --filter "$filter_options" copy temperature.nc compressed.nc
 ```
 
-As an alternative, the `setfilter` function is also supported. The function allows the user to specify a filter for every variable in a netcdf file. Prepare a file `myfilter` containing the filter specification:
+To apply those options only to the `temperature` variable, write them to a `setfilter` configuration file and pass it to CDO.
 
-```
-temperature="308,721,1440,1128792064,1,1056964608"
-```
-
-Then run:
-
-```
-HDF5_PLUGIN_PATH=<path/to/filter> cdo -b F32 setfilter,filename=myfilter temperature.nc compressed.nc
+```bash
+printf 'temperature="%s"\n' "$filter_options" > myfilter
+cdo -b F32 setfilter,filename=myfilter temperature.nc compressed.nc
 ```
 
-**CAUTION** Make sure to set output precision to float32 in cdo using `-b F32`! Otherwise, undefined behavior will occur (Segmentation Fault or incorrect result). Also make sure the chunksize of input netcdf file is a multiple of the tile size (height, width). If not, please either change height & width or rechunk the file using `nccopy -c ...` .
+Set output precision to float32 in CDO using `-b F32`. The number of samples per chunk must be a multiple of the tile area. When linked to HDF5, the plugin also checks that the final two chunk dimensions match the supplied height and width.
 
 # Extra configurations through environment variables
+
+- Set `EBCC_FILL_VALUE` when writing to preserve a float32 fill value such as `-9999` or `nan`. This works with either build configuration and overrides an explicit HDF5 dataset fill value. Readers recover fill values at their original positions without setting the variable.
 
 - `EBCC_KAPPA`: positive base-layer allocation weight for error-bound modes, default `2.25`; ignored in `FIXED_CR` mode. Larger values retain more JPEG2000 coding passes. The final error bound is still verified; invalid values fall back to the default.
 - `EBCC_DISABLE_MCT=1`: disable the component-axis transform during encoding. Other values keep MCT enabled for multicomponent chunks. Decoding requires no matching encoder settings.

@@ -11,9 +11,10 @@ class CodecConfigT(ctypes.Structure):
         ('dims', ctypes.c_size_t * 3),
         ('base_cr', ctypes.c_float),
         ('residual_compression_type', ctypes.c_int),
-        ('residual_cr', ctypes.c_float),
         ('error', ctypes.c_float),
         ('chunk_dims', ctypes.c_size_t * 3),
+        ('has_fill_value', ctypes.c_int),
+        ('fill_value', ctypes.c_float),
     ]
 
 class EBCCZarrFilter(Codec):

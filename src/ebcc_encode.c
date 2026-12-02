@@ -22,7 +22,7 @@ size_t ebcc_encode_constant(float value, const size_t dims[3], uint8_t **out_buf
     memcpy(&header.minval_bits, &value, sizeof(value));
     header.maxval_bits = header.minval_bits;
     uint64_t samples = (uint64_t)dims[0] * dims[1] * dims[2];
-    header.tail_size = sizeof(samples);
+    header.base_payload_size = sizeof(samples);
     *out_buffer = malloc(sizeof(header) + sizeof(samples));
     if (!*out_buffer) return 0;
     memcpy(*out_buffer, &header, sizeof(header));
@@ -35,12 +35,9 @@ static size_t write_field(const size_t dims[3], float lo, float hi,
         uint8_t **output, int use_fixed_quantization, int sample) {
     size_t n = dims[0], directory_size = n > 1 ? n * sizeof(residual_header_t) : 0;
     size_t residual_size = directory_size;
-    uint64_t raw_size = 0;
     for (size_t c = 0; c < n; ++c) {
-        if (residuals[c].size > SIZE_MAX - residual_size ||
-                residuals[c].raw_size > UINT64_MAX - raw_size) return 0;
+        if (residuals[c].size > SIZE_MAX - residual_size) return 0;
         residual_size += residuals[c].size;
-        raw_size += residuals[c].raw_size;
     }
     if (residual_size > SIZE_MAX - sizeof(ebcc_header_t) ||
             base_size > SIZE_MAX - sizeof(ebcc_header_t) - residual_size) return 0;
@@ -55,10 +52,9 @@ static size_t write_field(const size_t dims[3], float lo, float hi,
     header.reserved = (uint16_t)n;
     memcpy(&header.minval_bits, &lo, sizeof(lo));
     memcpy(&header.maxval_bits, &hi, sizeof(hi));
-    header.coeffs_size = raw_size;
     if (n == 1) memcpy(&header.residual_minval_bits, &residuals[0].step, sizeof(double));
-    header.compressed_size = residual_size;
-    header.tail_size = base_size;
+    header.residual_payload_size = residual_size;
+    header.base_payload_size = base_size;
     memcpy(out, &header, sizeof(header));
     size_t offset = sizeof(header) + directory_size;
     for (size_t c = 0; c < n; ++c) {

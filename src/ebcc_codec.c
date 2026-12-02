@@ -1,4 +1,5 @@
 #include "ebcc_internal.h"
+#include "ebcc_fill.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -264,10 +265,17 @@ void log_set_level_from_env() {
     }
 }
 
-/* Range of the data; FALSE if it holds a NaN or Inf. */
-static int finite_range(const float *data, size_t count, float *minval, float *maxval) {
-    *minval = *maxval = data[0];
+/* An entirely masked block uses zero as its constant base. */
+static int finite_range(const float *data, size_t count, const float *fill,
+        size_t *masked, float *minval, float *maxval) {
+    *masked = 0;
+    *minval = INFINITY;
+    *maxval = -INFINITY;
     for (size_t i = 0; i < count; ++i) {
+        if (fill && ebcc_is_fill(data[i], *fill)) {
+            ++*masked;
+            continue;
+        }
         if (!isfinite(data[i])) {
             log_error("NaN or Inf found in data at index %zu", i);
             return FALSE;
@@ -279,6 +287,7 @@ static int finite_range(const float *data, size_t count, float *minval, float *m
             *maxval = data[i];
         }
     }
+    if (*masked == count) *minval = *maxval = 0;
     return TRUE;
 }
 
@@ -289,7 +298,8 @@ size_t ebcc_encode(float *data, codec_config_t *config, uint8_t **out_buffer) {
     log_set_level_from_env();
 
     size_t tot_size = 0;
-    if (!ebcc_dims_valid(config->dims) || !product_size_t(config->dims, &tot_size)) {
+    if (!ebcc_dims_valid(config->dims) || !product_size_t(config->dims, &tot_size) ||
+            tot_size > SIZE_MAX / sizeof(float)) {
         log_error("Invalid EBCC dimensions: 1..%d components and spatial sides %d..%d required",
                 EBCC_MAX_MCT_COMPONENTS, EBCC_MIN_INTERNAL_IMAGE_DIM, EBCC_MAX_INTERNAL_IMAGE_DIM);
         return 0;
@@ -305,33 +315,51 @@ size_t ebcc_encode(float *data, codec_config_t *config, uint8_t **out_buffer) {
     }
     print_config(config);
 
-    float minval, maxval;
-    if (!finite_range(data, tot_size, &minval, &maxval)) {
+    float minval, maxval, fill;
+    int has_fill = ebcc_resolve_fill(config, &fill);
+    size_t masked;
+    if (!finite_range(data, tot_size, has_fill ? &fill : NULL, &masked, &minval, &maxval)) {
         return 0;
-    }
-    if (minval == maxval) {
-        return ebcc_encode_constant(minval, config->dims, out_buffer);
     }
 
     double range = (double) maxval - minval;
     double error_bound = 0;
     if (config->residual_compression_type != FIXED_CR)
         error_bound = config->residual_compression_type == RELATIVE_ERROR ? config->error * range : config->error;
-    if (!isfinite((float) range) || (config->residual_compression_type != FIXED_CR &&
+    if (!isfinite((float) range) || (range != 0 && config->residual_compression_type != FIXED_CR &&
             (!isfinite(error_bound) || error_bound <= 0))) {
         log_error("Encoding requires a positive finite error bound and a finite data range");
         return 0;
     }
 
+    size_t size;
+    if (minval == maxval) {
+        size = ebcc_encode_constant(minval, config->dims, out_buffer);
+    } else {
+        float *replaced = NULL;
+        if (masked) {
+            replaced = ebcc_replace_fill(data, config->dims, fill);
+            if (!replaced) return 0;
+        }
+        const float *field = masked ? replaced : data;
 #ifdef ENABLE_PERF
-    prctl(PR_TASK_PERF_EVENTS_ENABLE);
+        prctl(PR_TASK_PERF_EVENTS_ENABLE);
 #endif
-    size_t size = config->residual_compression_type == FIXED_CR ?
-        ebcc_encode_base_only(data, config->dims, minval, maxval, config->base_cr, out_buffer) :
-        ebcc_encode_field(data, config->dims, minval, maxval, error_bound, out_buffer);
+        size = config->residual_compression_type == FIXED_CR ?
+            ebcc_encode_base_only(field, config->dims, minval, maxval, config->base_cr, out_buffer) :
+            ebcc_encode_field(field, config->dims, minval, maxval, error_bound, out_buffer);
 #ifdef ENABLE_PERF
-    prctl(PR_TASK_PERF_EVENTS_DISABLE);
+        prctl(PR_TASK_PERF_EVENTS_DISABLE);
 #endif
+        free(replaced);
+    }
+    if (size && masked) {
+        size = ebcc_append_fill_mask(out_buffer, size, data, tot_size, fill);
+        if (!size) {
+            free(*out_buffer);
+            *out_buffer = NULL;
+        }
+    }
     return size;
 }
 
@@ -504,8 +532,10 @@ size_t ebcc_encode_chunking_compat(float *data, codec_config_t *config, uint8_t 
             log_fatal("Invalid EBCC dimensions: size overflow or zero-sized data");
             return 0;
         }
-        float minval, maxval;
-        if (!finite_range(data, total_size, &minval, &maxval)) {
+        float minval, maxval, fill;
+        size_t masked;
+        int has_fill = ebcc_resolve_fill(config, &fill);
+        if (!finite_range(data, total_size, has_fill ? &fill : NULL, &masked, &minval, &maxval)) {
             return 0;
         }
         compat_config.error *= maxval - minval;
